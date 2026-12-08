@@ -167,7 +167,10 @@ jobs:
           # xr1 专属:写死了该机的接口名/网段/服务 ⇒ 烤到别的设备上是死码或误配
           XR1_ONLY="files/usr/sbin/wg-failover-watchdog files/etc/hotplug.d/iface files/etc/rc.local files/etc/uci-defaults"
           # 设备中立:同型号硬件都适用,且不含任何站点/网络配置
-          COMMON_RE='^(files/README\.md|files/lib/|files/etc/hotplug\.d/net/|files/www/)'
+          # 10A 自动 failsafe(autofs):脚本内按 board 名判断,站点相关值(mgmt_addr / peer)默认留空,
+          # 由各机自己的 overlay 覆盖 ⇒ 属于设备中立件,xr1 与 xr1-cn 都要带(user 12-08 A5「两台对齐」)。
+          # files/etc/rc.d/S99autofs-health 是符号链接,不在 find -type f 的校验范围内,随目录保留。
+          COMMON_RE='^(files/README\.md|files/lib/|files/etc/hotplug\.d/net/|files/www/|files/etc/config/autofs$|files/etc/init\.d/autofs-health$|files/usr/sbin/autofs-health$|files/etc/rc\.button/reset$)'
 
           case "$OV" in
             xr1)
