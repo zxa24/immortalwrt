@@ -1,0 +1,80 @@
+#!/bin/sh
+# autofs-health: boot-time reachability check (design: REPARTITION-PLAN.md "⑩ = 10A", case 3).
+#
+# Healthy = ANY management path works:
+#   (i)  tailscale BackendState=Running, or
+#   (ii) LAN path: mgmt_addr is configured, dropbear listens on :22, the interface holding
+#        mgmt_addr has carrier, and (if `peer` is set) the peer answers ping.
+# Healthy  -> boot counter (rootfs_data:/.autofs/count) reset to 0, exit.
+# After health_timeout seconds of uptime still unhealthy:
+#   some LAN port has carrier -> reboot (preinit counts it; max_fail -> failsafe)
+#   no LAN port has carrier   -> log only, keep checking (failsafe would be unreachable too)
+
+. /lib/functions.sh
+
+COUNT=/overlay/.autofs/count
+
+log() { logger -t autofs-health "$*"; }
+
+case "$(cat /tmp/sysinfo/board_name 2>/dev/null)" in
+gemtek,xr1710g*) ;;
+*) exit 0 ;;
+esac
+
+config_load autofs
+config_get enabled main enabled 1
+config_get timeout main health_timeout 300
+config_get mgmt main mgmt_addr ""
+# default: the LAN address of this device
+[ -n "$mgmt" ] || mgmt=$(uci -q get network.lan.ipaddr)
+mgmt=${mgmt%%/*}
+config_get peer main peer ""
+[ "$enabled" = "1" ] || exit 0
+
+uptime_s() { cut -d. -f1 /proc/uptime; }
+
+ts_ok() {
+	command -v tailscale >/dev/null || return 1
+	tailscale status --json 2>/dev/null | grep -q '"BackendState": *"Running"'
+}
+
+lan_ok() {
+	local dev
+	[ -n "$mgmt" ] || return 1
+	dev=$(ip -4 addr show | awk -v a="$mgmt" '
+		/^[0-9]+:/ { d = $2; sub(":$", "", d); sub("@.*", "", d) }
+		$1 == "inet" { split($2, x, "/"); if (x[1] == a) { print d; exit } }')
+	[ -n "$dev" ] || return 1
+	[ "$(cat /sys/class/net/$dev/carrier 2>/dev/null)" = "1" ] || return 1
+	netstat -ltn 2>/dev/null | grep -q ':22 ' || return 1
+	[ -z "$peer" ] || ping -c 1 -W 2 "$peer" >/dev/null 2>&1 || return 1
+	return 0
+}
+
+lan_carrier() {
+	local p
+	for p in $(jsonfilter -i /etc/board.json -e '@.network.lan.ports[*]' 2>/dev/null); do
+		[ "$(cat /sys/class/net/$p/carrier 2>/dev/null)" = "1" ] && return 0
+	done
+	return 1
+}
+
+warned=0
+while :; do
+	if ts_ok || lan_ok; then
+		mkdir -p "${COUNT%/*}" && echo 0 > "$COUNT" && sync
+		log "healthy at uptime $(uptime_s)s (tailscale=$(ts_ok && echo 1 || echo 0) lan=$(lan_ok && echo 1 || echo 0)); counter reset"
+		exit 0
+	fi
+	if [ "$(uptime_s)" -ge "$timeout" ]; then
+		if lan_carrier; then
+			log "unreachable after ${timeout}s and a LAN port has carrier: rebooting (counter $(cat $COUNT 2>/dev/null))"
+			sync
+			reboot
+			exit 0
+		fi
+		[ "$warned" = 1 ] || log "unreachable after ${timeout}s but no LAN carrier: failsafe would not help, not rebooting"
+		warned=1
+	fi
+	sleep 15
+done

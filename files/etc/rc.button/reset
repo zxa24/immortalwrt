@@ -1,0 +1,42 @@
+#!/bin/sh
+# Stock OpenWrt /etc/rc.button/reset (base-files; device copy md5 bc5c03efd931... on a0a51f8)
+# plus ONE change for autofs (REPARTITION-PLAN.md "⑩ = 10A", user 12-08 choice b):
+# a factory reset from the PHYSICAL button leaves the one-shot marker
+# /overlay/.autofs/allow-default, so the next boot comes up with the default config
+# instead of autofs's "unrestored" failsafe. A remote `firstboot -y` does not.
+# If the marker cannot be written the device still reboots (and lands in failsafe).
+# Keep in sync with upstream base-files when rebasing.
+
+. /lib/functions.sh
+
+OVERLAY="$( grep ' /overlay ' /proc/mounts )"
+
+autofs_allow_default() {
+	mkdir -p /overlay/.autofs && touch /overlay/.autofs/allow-default && sync
+}
+
+case "$ACTION" in
+pressed)
+	[ -z "$OVERLAY" ] && return 0
+
+	return 5
+;;
+timeout)
+	. /etc/diag.sh
+	set_state failsafe
+;;
+released)
+	if [ "$SEEN" -lt 1 ]
+	then
+		echo "REBOOT" > /dev/console
+		sync
+		reboot
+	elif [ "$SEEN" -ge 5 -a -n "$OVERLAY" ]
+	then
+		echo "FACTORY RESET" > /dev/console
+		factoryreset -y && { autofs_allow_default || :; } && reboot &
+	fi
+;;
+esac
+
+return 0

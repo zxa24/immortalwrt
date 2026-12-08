@@ -1,0 +1,155 @@
+#!/bin/sh
+# autofs: automatic failsafe for Gemtek XR1710G (design: REPARTITION-PLAN.md "⑩ = 10A").
+#
+# Runs in preinit BEFORE 30_failsafe_wait. Creating /tmp/failsafe_button makes
+# 30_failsafe_wait (line ~100) enter failsafe exactly as if the button was pressed.
+#
+# Cases (first match wins):
+#   no-volume   rootfs_data UBI volume missing                  -> failsafe
+#   empty       rootfs_data never formatted (first LEB all 0xFF) -> failsafe (restore config)
+#   mount-fail  UBIFS read-only mount fails                      -> failsafe
+#   unrestored  overlay has no upper/etc/config/network and no
+#               .autofs/allow-default marker                     -> failsafe (restore config)
+#   count       boot counter >= max_fail (counter is cleared by
+#               /usr/sbin/autofs-health once the device is
+#               reachable; see that file)                        -> failsafe, counter reset
+# Counter write failure never blocks a normal boot.
+#
+# In failsafe all LAN ports (board.json network.lan.ports) are bridged and get every
+# address in fs_addr (default 192.168.1.1/24 + 192.168.53.1/24). No DHCP, no Wi-Fi.
+#
+# .autofs/allow-default is a ONE-SHOT marker: it lets the next boot come up with the
+# default config and is deleted by that boot. It is written by the reset button's
+# factory reset (/etc/rc.button/reset: a person on site wants the default config);
+# a remote `firstboot -y` does not write it and therefore ends in failsafe.
+# fstools' factoryreset keeps dot-directories in the overlay root (overlay_delete only
+# recurses glob "*" matches), so .autofs/ survives a factory reset.
+# Manual escape hatch for a deliberate default-config boot, from failsafe:
+#   mount_root && mkdir -p /overlay/.autofs && touch /overlay/.autofs/allow-default && reboot
+
+AUTOFS_MNT=/tmp/autofs.mnt
+
+autofs_log() {
+	echo "autofs: $*" > /dev/kmsg 2>/dev/null
+	echo "autofs: $*"
+}
+
+autofs_board_ok() {
+	case "$(cat /tmp/sysinfo/board_name 2>/dev/null)" in
+	gemtek,xr1710g*) return 0 ;;
+	esac
+	return 1
+}
+
+# $1 = option, $2 = default, $3 = optional uci config dir
+autofs_opt() {
+	local v
+	if [ -n "$3" ]; then
+		v=$(uci -q -c "$3" get "autofs.main.$1")
+	else
+		v=$(uci -q get "autofs.main.$1")
+	fi
+	echo "${v:-$2}"
+}
+
+autofs_trigger() {
+	autofs_log "entering failsafe: $1"
+	echo "autofs:$1" > /tmp/failsafe_button
+}
+
+autofs_check() {
+	local vol= d n max c cfgdir= allow
+
+	autofs_board_ok || return 0
+	[ "$(autofs_opt enabled 1)" = "1" ] || return 0
+
+	for d in /sys/class/ubi/ubi0_*; do
+		[ -f "$d/name" ] || continue
+		[ "$(cat "$d/name")" = "rootfs_data" ] && vol=/dev/${d##*/} && break
+	done
+	[ -n "$vol" ] && [ -e "$vol" ] || { autofs_trigger no-volume; return 0; }
+
+	# unmapped LEBs read back as 0xFF; a formatted UBIFS has its superblock in LEB 0
+	n=$(dd if="$vol" bs=4096 count=1 2>/dev/null | tr -d '\377' | wc -c)
+	[ "$n" -gt 0 ] || { autofs_trigger empty; return 0; }
+
+	mkdir -p "$AUTOFS_MNT"
+	mount -t ubifs -o ro ubi0:rootfs_data "$AUTOFS_MNT" 2>/dev/null || {
+		autofs_trigger mount-fail
+		return 0
+	}
+
+	allow=0
+	[ -e "$AUTOFS_MNT/.autofs/allow-default" ] && allow=1
+	if [ ! -e "$AUTOFS_MNT/upper/etc/config/network" ] && [ "$allow" = 0 ]; then
+		umount "$AUTOFS_MNT"
+		autofs_trigger unrestored
+		return 0
+	fi
+
+	# per-device settings restored into the overlay win over the ROM defaults
+	[ -f "$AUTOFS_MNT/upper/etc/config/autofs" ] && cfgdir="$AUTOFS_MNT/upper/etc/config"
+	if [ -n "$cfgdir" ] && [ "$(autofs_opt enabled 1 "$cfgdir")" != "1" ]; then
+		umount "$AUTOFS_MNT"
+		return 0
+	fi
+	max=$(autofs_opt max_fail 3 "$cfgdir")
+
+	mount -o remount,rw "$AUTOFS_MNT" 2>/dev/null || {
+		autofs_log "cannot remount rw, counter not updated (normal boot continues)"
+		umount "$AUTOFS_MNT"
+		return 0
+	}
+	mkdir -p "$AUTOFS_MNT/.autofs"
+	# one-shot: consume the marker (whether used now or stale)
+	[ "$allow" = 1 ] && rm -f "$AUTOFS_MNT/.autofs/allow-default" && autofs_log "allow-default marker consumed"
+	c=$(cat "$AUTOFS_MNT/.autofs/count" 2>/dev/null)
+	case "$c" in ''|*[!0-9]*) c=0 ;; esac
+
+	if [ "$c" -ge "$max" ]; then
+		echo 0 > "$AUTOFS_MNT/.autofs/count"
+		sync
+		umount "$AUTOFS_MNT"
+		autofs_trigger "count=$c"
+		return 0
+	fi
+
+	echo $((c + 1)) > "$AUTOFS_MNT/.autofs/count" 2>/dev/null || \
+		autofs_log "counter write failed (normal boot continues)"
+	sync
+	umount "$AUTOFS_MNT"
+	autofs_log "boot count $((c + 1))/$max"
+}
+
+autofs_failsafe_net() {
+	local ports p a addrs
+
+	autofs_board_ok || return 0
+	[ "$(autofs_opt enabled 1)" = "1" ] || return 0
+
+	ports=$(jsonfilter -i /tmp/board.json -e '@.network.lan.ports[*]' 2>/dev/null)
+	[ -n "$ports" ] || ports=$(jsonfilter -i /etc/board.json -e '@.network.lan.ports[*]' 2>/dev/null)
+	[ -n "$ports" ] || { autofs_log "no lan ports in board.json, keeping stock failsafe network"; return 0; }
+
+	addrs=$(uci -q get autofs.main.fs_addr)
+	[ -n "$addrs" ] || addrs="192.168.1.1/24 192.168.53.1/24"
+
+	ip link add br-fs type bridge 2>/dev/null || {
+		autofs_log "cannot create br-fs, keeping stock failsafe network"
+		return 0
+	}
+	for p in $ports; do
+		grep -q "^ *$p:" /proc/net/dev || continue
+		ip -4 addr flush dev "$p" 2>/dev/null
+		ip link set "$p" master br-fs
+		ip link set "$p" up
+	done
+	ip link set br-fs up
+	for a in $addrs; do
+		ip -4 addr add "$a" dev br-fs
+	done
+	autofs_log "failsafe network: br-fs = [$ports] addr [$addrs]"
+}
+
+boot_hook_add preinit_main autofs_check
+boot_hook_add failsafe autofs_failsafe_net

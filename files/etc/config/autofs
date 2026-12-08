@@ -1,0 +1,16 @@
+
+config autofs 'main'
+	# 1 = automatic failsafe enabled (only acts on gemtek,xr1710g*)
+	option enabled '1'
+	# consecutive unconfirmed boots before failsafe (user 12-08: 3)
+	option max_fail '3'
+	# seconds of uptime to become reachable before an unhealthy reboot (user 12-08: 5 min)
+	option health_timeout '300'
+	# LAN management address checked by the health test (normal mode);
+	# empty = network.lan.ipaddr. xr1-cn: set '192.168.53.1' together with peer.
+	option mgmt_addr ''
+	# optional LAN peer that must answer ping (xr1-cn: 096 = 192.168.53.99); empty = skip
+	option peer ''
+	# addresses put on the failsafe bridge (all LAN ports)
+	list fs_addr '192.168.1.1/24'
+	list fs_addr '192.168.53.1/24'
