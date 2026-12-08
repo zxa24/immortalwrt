@@ -13,6 +13,14 @@
 #   count       boot counter >= max_fail (counter is cleared by
 #               /usr/sbin/autofs-health once the device is
 #               reachable; see that file)                        -> failsafe, counter reset
+#   window      .autofs/window marker (written by autofs-health
+#               when the device came up unreachable)             -> TIMED failsafe window
+# All failsafes above except "window" wait for a person indefinitely (user 12-08, A3).
+#
+# Timed window (user 12-08): failsafe stays up for fs_window seconds (default 300).
+#   An SSH connection to port 22 during the window -> failsafe stays, no timeout.
+#   No SSH connection -> write .autofs/skip and reboot; the next boot is a normal boot
+#   and autofs-health does not open another window during that boot (/tmp/autofs.skip).
 # Counter write failure never blocks a normal boot.
 #
 # In failsafe all LAN ports (board.json network.lan.ports) are bridged and get every
@@ -28,6 +36,10 @@
 #   mount_root && mkdir -p /overlay/.autofs && touch /overlay/.autofs/allow-default && reboot
 
 AUTOFS_MNT=/tmp/autofs.mnt
+# this boot is a timed failsafe window; content = window length in seconds
+AUTOFS_WIN_FLAG=/tmp/autofs.window
+# this boot follows an unused window: no new window this boot (read by autofs-health)
+AUTOFS_SKIP_FLAG=/tmp/autofs.skip
 
 autofs_log() {
 	echo "autofs: $*" > /dev/kmsg 2>/dev/null
@@ -58,7 +70,8 @@ autofs_trigger() {
 }
 
 autofs_check() {
-	local vol= d n max c cfgdir= allow
+	local vol= d n max win c cfgdir= allow
+	local st="$AUTOFS_MNT/.autofs"
 
 	autofs_board_ok || return 0
 	[ "$(autofs_opt enabled 1)" = "1" ] || return 0
@@ -80,7 +93,7 @@ autofs_check() {
 	}
 
 	allow=0
-	[ -e "$AUTOFS_MNT/.autofs/allow-default" ] && allow=1
+	[ -e "$st/allow-default" ] && allow=1
 	if [ ! -e "$AUTOFS_MNT/upper/etc/config/network" ] && [ "$allow" = 0 ]; then
 		umount "$AUTOFS_MNT"
 		autofs_trigger unrestored
@@ -94,27 +107,50 @@ autofs_check() {
 		return 0
 	fi
 	max=$(autofs_opt max_fail 3 "$cfgdir")
+	case "$max" in ''|*[!0-9]*) max=3 ;; esac
+	win=$(autofs_opt fs_window 300 "$cfgdir")
+	case "$win" in ''|*[!0-9]*) win=300 ;; esac
 
 	mount -o remount,rw "$AUTOFS_MNT" 2>/dev/null || {
 		autofs_log "cannot remount rw, counter not updated (normal boot continues)"
 		umount "$AUTOFS_MNT"
 		return 0
 	}
-	mkdir -p "$AUTOFS_MNT/.autofs"
+	mkdir -p "$st"
 	# one-shot: consume the marker (whether used now or stale)
-	[ "$allow" = 1 ] && rm -f "$AUTOFS_MNT/.autofs/allow-default" && autofs_log "allow-default marker consumed"
-	c=$(cat "$AUTOFS_MNT/.autofs/count" 2>/dev/null)
+	[ "$allow" = 1 ] && rm -f "$st/allow-default" && autofs_log "allow-default marker consumed"
+	c=$(cat "$st/count" 2>/dev/null)
 	case "$c" in ''|*[!0-9]*) c=0 ;; esac
 
+	# boots that never got far enough to be judged: untimed failsafe (takes precedence)
 	if [ "$c" -ge "$max" ]; then
-		echo 0 > "$AUTOFS_MNT/.autofs/count"
+		echo 0 > "$st/count"
+		rm -f "$st/window" "$st/skip"
 		sync
 		umount "$AUTOFS_MNT"
 		autofs_trigger "count=$c"
 		return 0
 	fi
 
-	echo $((c + 1)) > "$AUTOFS_MNT/.autofs/count" 2>/dev/null || \
+	# the previous boot came up but was unreachable: timed failsafe window
+	if [ -e "$st/window" ]; then
+		echo 0 > "$st/count"
+		rm -f "$st/window" "$st/skip"
+		sync
+		umount "$AUTOFS_MNT"
+		echo "$win" > "$AUTOFS_WIN_FLAG"
+		autofs_trigger "window=${win}s"
+		return 0
+	fi
+
+	# the previous boot was an unused window: plain normal boot
+	if [ -e "$st/skip" ]; then
+		rm -f "$st/skip"
+		touch "$AUTOFS_SKIP_FLAG"
+		autofs_log "previous failsafe window was not used: normal boot, no window this boot"
+	fi
+
+	echo $((c + 1)) > "$st/count" 2>/dev/null || \
 		autofs_log "counter write failed (normal boot continues)"
 	sync
 	umount "$AUTOFS_MNT"
@@ -151,5 +187,48 @@ autofs_failsafe_net() {
 	autofs_log "failsafe network: br-fs = [$ports] addr [$addrs]"
 }
 
+# an ESTABLISHED (st 01) TCP connection whose local port is 22 (0x0016)
+autofs_ssh_seen() {
+	cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | \
+		awk '$2 ~ /:0016$/ && $4 == "01" { f = 1 } END { exit !f }'
+}
+
+# $1 = window length in seconds. Polls every 5 s; sessions shorter than that may be missed.
+autofs_window_wait() {
+	local win=$1 t=0
+
+	case "$win" in ''|*[!0-9]*) win=300 ;; esac
+	autofs_log "failsafe window ${win}s: an SSH connection keeps failsafe, otherwise normal boot"
+	while :; do
+		if autofs_ssh_seen; then
+			touch /tmp/autofs.accessed
+			autofs_log "failsafe window: SSH connection seen at ${t}s, staying in failsafe"
+			return 0
+		fi
+		[ "$t" -lt "$win" ] || break
+		sleep 5
+		t=$((t + 5))
+	done
+
+	autofs_log "failsafe window: no SSH connection in ${win}s, rebooting to normal mode"
+	mkdir -p "$AUTOFS_MNT"
+	if mount -t ubifs ubi0:rootfs_data "$AUTOFS_MNT" 2>/dev/null; then
+		{ mkdir -p "$AUTOFS_MNT/.autofs" && echo 1 > "$AUTOFS_MNT/.autofs/skip"; } 2>/dev/null || \
+			autofs_log "cannot write skip marker (next boot may open another window)"
+		sync
+		umount "$AUTOFS_MNT"
+	else
+		autofs_log "cannot mount rootfs_data for skip marker (next boot may open another window)"
+	fi
+	sync
+	reboot -f
+}
+
+autofs_failsafe_window() {
+	[ -f "$AUTOFS_WIN_FLAG" ] || return 0
+	( autofs_window_wait "$(cat "$AUTOFS_WIN_FLAG")" ) </dev/null >/dev/null 2>&1 &
+}
+
 boot_hook_add preinit_main autofs_check
 boot_hook_add failsafe autofs_failsafe_net
+boot_hook_add failsafe autofs_failsafe_window

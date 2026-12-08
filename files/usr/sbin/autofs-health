@@ -7,12 +7,16 @@
 #        mgmt_addr has carrier, and (if `peer` is set) the peer answers ping.
 # Healthy  -> boot counter (rootfs_data:/.autofs/count) reset to 0, exit.
 # After health_timeout seconds of uptime still unhealthy:
-#   some LAN port has carrier -> reboot (preinit counts it; max_fail -> failsafe)
-#   no LAN port has carrier   -> log only, keep checking (failsafe would be unreachable too)
+#   this boot follows an unused failsafe window (/tmp/autofs.skip)
+#                              -> log only, keep checking (no second window this boot)
+#   some LAN port has carrier  -> write .autofs/window and reboot; preinit then opens a
+#                                 TIMED failsafe window (see /lib/preinit/29_auto_failsafe)
+#   no LAN port has carrier    -> log only, keep checking (failsafe would be unreachable too)
 
 . /lib/functions.sh
 
-COUNT=/overlay/.autofs/count
+ST=/overlay/.autofs
+SKIP_FLAG=/tmp/autofs.skip
 
 log() { logger -t autofs-health "$*"; }
 
@@ -59,22 +63,33 @@ lan_carrier() {
 	return 1
 }
 
-warned=0
+warned=
+warn_once() {
+	[ "$warned" = "$1" ] && return 0
+	warned=$1
+	log "$2"
+}
+
 while :; do
 	if ts_ok || lan_ok; then
-		mkdir -p "${COUNT%/*}" && echo 0 > "$COUNT" && sync
+		mkdir -p "$ST" && echo 0 > "$ST/count" && rm -f "$ST/window" && sync
 		log "healthy at uptime $(uptime_s)s (tailscale=$(ts_ok && echo 1 || echo 0) lan=$(lan_ok && echo 1 || echo 0)); counter reset"
 		exit 0
 	fi
 	if [ "$(uptime_s)" -ge "$timeout" ]; then
-		if lan_carrier; then
-			log "unreachable after ${timeout}s and a LAN port has carrier: rebooting (counter $(cat $COUNT 2>/dev/null))"
-			sync
-			reboot
-			exit 0
+		if [ -e "$SKIP_FLAG" ]; then
+			warn_once skip "unreachable after ${timeout}s, but the previous failsafe window was not used: no new window this boot"
+		elif lan_carrier; then
+			if { mkdir -p "$ST" && echo "$(uptime_s)" > "$ST/window"; } 2>/dev/null; then
+				log "unreachable after ${timeout}s and a LAN port has carrier: rebooting into a timed failsafe window"
+				sync
+				reboot
+				exit 0
+			fi
+			warn_once nomark "unreachable after ${timeout}s but the window marker cannot be written: not rebooting"
+		else
+			warn_once nocarrier "unreachable after ${timeout}s but no LAN carrier: failsafe would not help, not rebooting"
 		fi
-		[ "$warned" = 1 ] || log "unreachable after ${timeout}s but no LAN carrier: failsafe would not help, not rebooting"
-		warned=1
 	fi
 	sleep 15
 done

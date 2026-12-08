@@ -2,10 +2,12 @@
 config autofs 'main'
 	# 1 = automatic failsafe enabled (only acts on gemtek,xr1710g*)
 	option enabled '1'
-	# consecutive unconfirmed boots before failsafe (user 12-08: 3)
+	# consecutive boots that never reached the health verdict before an UNTIMED failsafe (user 12-08: 3)
 	option max_fail '3'
-	# seconds of uptime to become reachable before an unhealthy reboot (user 12-08: 5 min)
+	# seconds of uptime to become reachable; then reboot into a timed failsafe window (user 12-08: 5 min)
 	option health_timeout '300'
+	# seconds the timed failsafe window waits for an SSH connection before booting normally (user 12-08: 5 min)
+	option fs_window '300'
 	# LAN management address checked by the health test (normal mode);
 	# empty = network.lan.ipaddr. xr1-cn: set '192.168.53.1' together with peer.
 	option mgmt_addr ''
