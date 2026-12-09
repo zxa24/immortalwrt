@@ -99,6 +99,25 @@ jobs:
         run: |
           set -euxo pipefail
           ./scripts/feeds update -a
+          # tailscale 1.102.2 = xr1-cn 现役版本(r0-3246134);锁定的 packages feed 是 1.98.3。
+          # 只改两个 Makefile,值逐字取自上游 immortalwrt/packages 58708c7034(tailscale: update to 1.102.2);
+          # tailscale 1.102.2 的 go.mod 要求 go 1.26.5,而 GOTOOLCHAIN=local ⇒ golang1.26 同步 1.26.4 → 1.26.5。
+          # 先核原值、后核新值,任一不符即失败(不静默编出别的版本)。(recovery-log §216 续17,user 12-08「5b」)
+          G=feeds/packages/lang/golang/golang1.26/Makefile
+          T=feeds/packages/net/tailscale/Makefile
+          grep -qx 'GO_VERSION_PATCH:=4' "$G"
+          grep -qx 'PKG_HASH:=4f668a32fbfc1132e6a881fb968c2f1dada631492a339211735fbb255a42602d' "$G"
+          grep -qx 'PKG_VERSION:=1.98.3' "$T"
+          grep -qx 'PKG_HASH:=9283ddbbf0a21ad37c725e09ac302aa96b37f00ca4b4142c00519cf983de0aa1' "$T"
+          sed -i -e 's/^GO_VERSION_PATCH:=4$/GO_VERSION_PATCH:=5/' \
+                 -e 's/^PKG_HASH:=4f668a32fbfc1132e6a881fb968c2f1dada631492a339211735fbb255a42602d$/PKG_HASH:=495be4bc87176ac567392e5b4116abd98466d33d7b49d41e764ccc6976b2dc42/' "$G"
+          sed -i -e 's/^PKG_VERSION:=1\.98\.3$/PKG_VERSION:=1.102.2/' \
+                 -e 's/^PKG_HASH:=9283ddbbf0a21ad37c725e09ac302aa96b37f00ca4b4142c00519cf983de0aa1$/PKG_HASH:=66c447b5555aa89e0690dc21e0ec59421302ceaa982f3ccc0df686b16f5d5505/' "$T"
+          grep -qx 'GO_VERSION_PATCH:=5' "$G"
+          grep -qx 'PKG_HASH:=495be4bc87176ac567392e5b4116abd98466d33d7b49d41e764ccc6976b2dc42' "$G"
+          grep -qx 'PKG_VERSION:=1.102.2' "$T"
+          grep -qx 'PKG_HASH:=66c447b5555aa89e0690dc21e0ec59421302ceaa982f3ccc0df686b16f5d5505' "$T"
+          ./scripts/feeds update -i packages
           ./scripts/feeds install -a
 
       - name: 生成配置
